@@ -1,0 +1,195 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: orchestrator-config
+  namespace: mysql-ha
+data:
+  orchestrator.conf.json: |
+    {
+      "Debug": false,
+      "ListenAddress": ":3000",
+
+      "BackendDB": "sqlite",
+      "SQLite3DataFile": "/var/lib/orchestrator/orc.db",
+      "RaftEnabled": false,
+
+      "MySQLTopologyUser": "orchestrator",
+      "MySQLTopologyPassword": "${ORC_TOPOLOGY_PASSWORD}",
+
+      "DiscoverySeeds": ["mysql-0.mysql:3306", "mysql-1.mysql:3306", "mysql-2.mysql:3306"],
+      "InstancePollSeconds": 5,
+      "DiscoverByShowSlaveHosts": true,
+      "HostnameResolveMethod": "none",
+      "MySQLHostnameResolveMethod": "@@report_host",
+      "DetectClusterAliasQuery": "SELECT 'mysql-ha'",
+      "RemoveTextFromHostnameDisplay": ".mysql:3306",
+      "UnseenInstanceForgetHours": 1,
+
+      "RecoverMasterClusterFilters": [".*"],
+      "RecoverIntermediateMasterClusterFilters": [".*"],
+      "RecoveryPeriodBlockSeconds": 60,
+      "FailureDetectionPeriodBlockMinutes": 1,
+      "ApplyMySQLPromotionAfterMasterFailover": true,
+      "DelayMasterPromotionIfSQLThreadNotUpToDate": true,
+      "DetachLostReplicasAfterMasterFailover": true,
+      "MasterFailoverDetachReplicaMasterHost": false,
+      "UseSuperReadOnly": true,
+      "RecoverNonWriteableMaster": true,
+
+      "ProcessesShellCommand": "sh",
+      "OnFailureDetectionProcesses": [
+        "echo \"$(date -Is) detected {failureType} on {failureCluster}\" >> /tmp/recovery.log"
+      ],
+      "PostMasterFailoverProcesses": [
+        "echo \"$(date -Is) recovered {failureType}: failed={failedHost} promoted={successorHost}\" >> /tmp/recovery.log"
+      ]
+    }
+
+  # orchestrator 가 보는 토폴로지를 파드 라벨(role=primary|replica|standalone)로 옮겨서
+  # mysql-primary / mysql-replicas 서비스가 올바른 파드를 가리키게 한다.
+  role-labeler.sh: |
+    #!/bin/bash
+    SA=/var/run/secrets/kubernetes.io/serviceaccount
+    NS=$(<$SA/namespace)
+    API="https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT}/api/v1/namespaces/${NS}/pods"
+    k8s() { curl -sS -m 5 --fail --cacert $SA/ca.crt -H "Authorization: Bearer $(<$SA/token)" "$@"; }
+
+    while sleep 5; do
+      instances=$(curl -sS -m 5 --fail http://127.0.0.1:3000/api/all-instances 2>/dev/null) || continue
+
+      # primary = 상위 소스가 없고, 쓰기 가능하고, 레플리카가 붙어 있는 노드. 정확히 1대일 때만 반영한다.
+      primary=$(jq -r '[.[] | select(.MasterKey.Hostname == "" and .IsLastCheckValid and (.ReadOnly | not)
+                              and ((.Replicas // .SlaveHosts // []) | length > 0)) | .Key.Hostname]
+                       | if length == 1 then .[0] else empty end' <<<"$instances")
+      [ -n "$primary" ] || continue
+
+      desired=$(jq -r --arg p "$primary" '.[] | [(.Key.Hostname | split(".")[0]),
+                  (if .Key.Hostname == $p then "primary"
+                   elif .MasterKey.Hostname != "" and .IsLastCheckValid
+                        and .ReplicationIOThreadRuning and .ReplicationSQLThreadRuning then "replica"
+                   else "standalone" end)] | @tsv' <<<"$instances")
+      current=$(k8s "${API}?labelSelector=app%3Dmysql" | jq -r '.items[] | [.metadata.name, (.metadata.labels.role // "")] | @tsv') || continue
+
+      while IFS=$'\t' read -r pod role; do
+        have=$(awk -F'\t' -v p="$pod" '$1 == p {print $2}' <<<"$current")
+        grep -q "^${pod}"$'\t' <<<"$current" || continue   # 파드가 없으면 건너뜀
+        [ "$have" = "$role" ] && continue
+        if k8s -o /dev/null -X PATCH -H 'Content-Type: application/merge-patch+json' \
+               -d "{\"metadata\":{\"labels\":{\"role\":\"${role}\"}}}" "${API}/${pod}"; then
+          echo "$(date -Is) ${pod}: role=${have:-<none>} -> ${role}"
+        fi
+      done <<<"$desired"
+    done
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: orchestrator
+  namespace: mysql-ha
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: orchestrator-pod-labeler
+  namespace: mysql-ha
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: orchestrator-pod-labeler
+  namespace: mysql-ha
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: orchestrator-pod-labeler
+subjects:
+  - kind: ServiceAccount
+    name: orchestrator
+    namespace: mysql-ha
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orchestrator
+  namespace: mysql-ha
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: orchestrator
+  template:
+    metadata:
+      labels:
+        app: orchestrator
+    spec:
+      serviceAccountName: orchestrator
+      securityContext:
+        fsGroup: 1001
+      containers:
+        - name: orchestrator
+          image: percona/percona-orchestrator:3.2.6-26.1
+          # 이미지 기본 entrypoint 는 Percona Operator 전용(TLS/raft 강제)이라 바이너리를 직접 실행한다
+          command:
+            - /usr/local/orchestrator/orchestrator
+            - -config
+            - /etc/orchestrator/config/orchestrator.conf.json
+            - http
+          workingDir: /usr/local/orchestrator
+          env:
+            - name: ORC_TOPOLOGY_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: mysql-secret, key: orchestrator-password}
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            httpGet: {path: /api/status, port: 3000}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /api/status, port: 3000}
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          volumeMounts:
+            - name: config
+              mountPath: /etc/orchestrator/config
+            - name: data
+              mountPath: /var/lib/orchestrator
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+        - name: role-labeler
+          image: percona/percona-orchestrator:3.2.6-26.1
+          command: ["bash", "/etc/orchestrator/config/role-labeler.sh"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/orchestrator/config
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+      volumes:
+        - name: config
+          configMap:
+            name: orchestrator-config
+        # 백엔드는 sqlite + emptyDir: 재시작하면 DiscoverySeeds 로 토폴로지를 다시 탐색한다
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orchestrator
+  namespace: mysql-ha
+spec:
+  selector:
+    app: orchestrator
+  ports:
+    - name: http
+      port: 3000

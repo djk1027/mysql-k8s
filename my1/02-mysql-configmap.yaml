@@ -1,0 +1,58 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-config
+  namespace: mysql-ha
+data:
+  # 모든 노드 공통 설정. server-id / report-host 는 StatefulSet 의 기동 커맨드에서 파드별로 지정한다.
+  ha.cnf: |
+    [mysqld]
+    gtid_mode                  = ON
+    enforce_gtid_consistency   = ON
+    log_bin                    = mysql-bin
+    log_replica_updates        = ON
+    binlog_expire_logs_seconds = 604800
+    relay_log_recovery         = ON
+    # 소스 장애를 레플리카가 빨리 감지하도록 (orchestrator 는 레플리카의 IO 스레드 상태도 본다)
+    replica_net_timeout        = 4
+
+  # 데이터 디렉터리를 처음 초기화할 때 딱 한 번 실행된다 (docker-entrypoint 가 source 한다).
+  init-replication.sh: |
+    ordinal="${HOSTNAME##*-}"
+
+    # 계정은 노드마다 로컬로 만들고(binlog 미기록) GTID 이력을 비워서
+    # 3대가 모두 동일한 빈 GTID 상태에서 시작하게 한다.
+    docker_process_sql --database=mysql <<SQL
+    SET @@SESSION.sql_log_bin = 0;
+    CREATE USER 'repl'@'%' IDENTIFIED BY '${MYSQL_REPL_PASSWORD}';
+    GRANT REPLICATION SLAVE ON *.* TO 'repl'@'%';
+    CREATE USER 'orchestrator'@'%' IDENTIFIED BY '${ORC_TOPOLOGY_PASSWORD}';
+    GRANT SUPER, PROCESS, REPLICATION SLAVE, REPLICATION CLIENT, RELOAD ON *.* TO 'orchestrator'@'%';
+    GRANT SELECT ON mysql.slave_master_info TO 'orchestrator'@'%';
+    GRANT SELECT ON performance_schema.* TO 'orchestrator'@'%';
+    RESET BINARY LOGS AND GTIDS;
+    SQL
+
+    # 최초 토폴로지: mysql-0 이 primary, 나머지는 mysql-0 의 레플리카.
+    # 이후 primary 변경은 orchestrator 가 담당한다.
+    if [ "$ordinal" != "0" ]; then
+      docker_process_sql <<SQL
+    CHANGE REPLICATION SOURCE TO
+      SOURCE_HOST = 'mysql-0.mysql',
+      SOURCE_PORT = 3306,
+      SOURCE_USER = 'repl',
+      SOURCE_PASSWORD = '${MYSQL_REPL_PASSWORD}',
+      SOURCE_AUTO_POSITION = 1,
+      GET_SOURCE_PUBLIC_KEY = 1,
+      SOURCE_CONNECT_RETRY = 1,
+      SOURCE_RETRY_COUNT = 86400,
+      SOURCE_HEARTBEAT_PERIOD = 2;
+    SQL
+    fi
+
+    # 모든 노드는 재시작 시 read-only 로 올라온다 (split-brain 방지).
+    # 쓰기 허용은 orchestrator 가 primary 로 판단한 노드에만 해준다.
+    docker_process_sql <<SQL
+    SET PERSIST read_only = ON;
+    SET PERSIST super_read_only = ON;
+    SQL

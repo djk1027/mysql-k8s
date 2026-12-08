@@ -1,0 +1,94 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mysql
+  namespace: mysql-ha
+spec:
+  serviceName: mysql
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: mysql
+  template:
+    metadata:
+      labels:
+        app: mysql
+    spec:
+      terminationGracePeriodSeconds: 60
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: mysql
+      containers:
+        - name: mysql
+          image: mysql:8.4
+          # 파드 순번으로 server-id(101~103)와 report-host 를 지정
+          command: ["bash", "-c"]
+          args:
+            - >-
+              exec docker-entrypoint.sh mysqld
+              --server-id=$((101 + ${HOSTNAME##*-}))
+              --report-host=${HOSTNAME}.mysql
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: mysql-secret, key: root-password}
+            - name: MYSQL_REPL_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: mysql-secret, key: repl-password}
+            - name: ORC_TOPOLOGY_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: mysql-secret, key: orchestrator-password}
+          ports:
+            - name: mysql
+              containerPort: 3306
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/mysql
+            - name: config
+              mountPath: /etc/mysql/conf.d/ha.cnf
+              subPath: ha.cnf
+            - name: config
+              mountPath: /docker-entrypoint-initdb.d/init-replication.sh
+              subPath: init-replication.sh
+          # TCP(127.0.0.1)로 확인해서 초기화용 임시 서버(소켓 전용)에는 통과하지 않게 한다
+          startupProbe:
+            exec:
+              command: ["bash", "-c", "MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -h127.0.0.1 -uroot -e 'SELECT 1'"]
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: ["bash", "-c", "MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -h127.0.0.1 -uroot -e 'SELECT 1'"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command: ["bash", "-c", "MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysqladmin -h127.0.0.1 -uroot ping"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 1Gi
+      volumes:
+        - name: config
+          configMap:
+            name: mysql-config
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
