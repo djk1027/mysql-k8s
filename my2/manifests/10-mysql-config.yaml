@@ -1,0 +1,110 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-config
+  namespace: mysql
+data:
+  # 모든 노드 공통 설정. server-id / report_host 는 initContainer 가 파드별로 생성한다.
+  mysql.cnf: |
+    [mysqld]
+    gtid_mode                = ON
+    enforce_gtid_consistency = ON
+    log_bin                  = mysql-bin
+    binlog_format            = ROW
+    log_replica_updates      = ON
+    relay_log                = relay-bin
+    binlog_expire_logs_seconds = 604800
+    skip_name_resolve        = ON
+    max_connections          = 500
+    # 소스 장애를 빨리 감지해야 Orchestrator 가 DeadMaster 로 판정한다.
+    replica_net_timeout      = 4
+
+  # 최초 기동(빈 datadir) 때 한 번만, 모든 노드에서 실행된다.
+  # sql_log_bin=0 으로 만들어 GTID 를 남기지 않는다 (errant transaction 방지).
+  init.sh: |
+    docker_process_sql <<SQL
+    SET @@SESSION.sql_log_bin = 0;
+
+    CREATE USER IF NOT EXISTS 'repl'@'%' IDENTIFIED WITH mysql_native_password BY '${REPL_PASSWORD}';
+    GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'repl'@'%';
+    GRANT SELECT ON performance_schema.* TO 'repl'@'%';
+
+    CREATE USER IF NOT EXISTS 'orchestrator'@'%' IDENTIFIED WITH mysql_native_password BY '${ORC_TOPOLOGY_PASSWORD}';
+    GRANT SUPER, PROCESS, RELOAD, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'orchestrator'@'%';
+    GRANT SELECT ON mysql.slave_master_info TO 'orchestrator'@'%';
+    GRANT SELECT ON performance_schema.* TO 'orchestrator'@'%';
+
+    CREATE USER IF NOT EXISTS 'monitor'@'%' IDENTIFIED WITH mysql_native_password BY '${MONITOR_PASSWORD}';
+    GRANT USAGE, REPLICATION CLIENT ON *.* TO 'monitor'@'%';
+
+    CREATE DATABASE IF NOT EXISTS app;
+    CREATE USER IF NOT EXISTS 'app'@'%' IDENTIFIED WITH mysql_native_password BY '${APP_PASSWORD}';
+    GRANT ALL PRIVILEGES ON app.* TO 'app'@'%';
+
+    -- 모든 노드는 항상 read-only 로 뜬다. 쓰기 허용은 agent / Orchestrator 가 결정한다.
+    SET PERSIST_ONLY super_read_only = ON;
+    RESET MASTER;
+    SQL
+
+  # 사이드카: 소스가 없고 read-only 인 노드(신규 노드, 재시작한 옛 primary)의 역할을 정한다.
+  # 이미 복제 중이거나 쓰기 가능한 노드는 건드리지 않는다 (토폴로지 변경은 Orchestrator 담당).
+  agent.sh: |
+    #!/bin/bash
+    set -u
+    # 이미지에 hostname 명령이 없어 resolv.conf 의 첫 search 도메인(<ns>.svc.<cluster domain>)을 쓴다.
+    while read -r k v _; do [ "$k" = search ] && SEARCH=$v; done < /etc/resolv.conf
+    DOMAIN="$SERVICE_NAME.$SEARCH"
+    FQDN="$HOSTNAME.$DOMAIN"
+    BASE=${HOSTNAME%-*}
+    ORD=${HOSTNAME##*-}
+    SRC_SQL="SELECT HOST FROM performance_schema.replication_connection_configuration WHERE CHANNEL_NAME=''"
+
+    log()  { echo "$(date -u +%FT%TZ) [agent] $*"; }
+    me()   { MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -h127.0.0.1 -uroot --connect-timeout=2 -NBe "$1" 2>/dev/null; }
+    peer() { MYSQL_PWD="$REPL_PASSWORD" mysql -h"$1" -urepl --connect-timeout=2 -NBe "$2" 2>/dev/null; }
+
+    join() {
+      log "joining $1 as replica"
+      me "STOP REPLICA;
+          CHANGE REPLICATION SOURCE TO SOURCE_HOST='$1', SOURCE_PORT=3306,
+            SOURCE_USER='repl', SOURCE_PASSWORD='${REPL_PASSWORD}', SOURCE_AUTO_POSITION=1,
+            SOURCE_CONNECT_RETRY=1, SOURCE_RETRY_COUNT=86400, SOURCE_HEARTBEAT_PERIOD=2;
+          START REPLICA;" || log "join failed"
+    }
+    promote() {
+      log "$1 -> enabling writes"
+      me "SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF;" || log "promote failed"
+    }
+
+    while sleep 5; do
+      me "SELECT 1" >/dev/null || continue
+      [ -n "$(me "$SRC_SQL")" ] && continue          # 레플리카
+      [ "$(me "SELECT @@global.read_only")" = "0" ] && continue   # primary
+
+      gtid=$(me "SELECT @@global.gtid_executed")
+      writable=""; other=""; follows_me=0; seen=0
+      for i in $(seq 0 $((MYSQL_REPLICAS - 1))); do
+        [ "$i" = "$ORD" ] && continue
+        p="$BASE-$i.$DOMAIN"
+        ro=$(peer "$p" "SELECT @@global.read_only") || continue
+        seen=$((seen + 1))
+        psrc=$(peer "$p" "$SRC_SQL")
+        if [ "$ro" = "0" ] && [ -z "$psrc" ]; then writable=$p; break; fi
+        if [ "$psrc" = "$FQDN" ]; then follows_me=1
+        elif [ -n "$psrc" ]; then other=$psrc; fi
+      done
+
+      if [ -n "$writable" ]; then
+        join "$writable"
+      elif [ "$follows_me" = 1 ] && [ -n "$gtid" ]; then
+        promote "peers still replicate from me (restart without failover)"
+      elif [ "$follows_me" = 1 ]; then
+        log "peers replicate from me but my data is empty; refusing to enable writes"
+      elif [ -n "$other" ]; then
+        join "$other"
+      elif [ "$ORD" = "0" ] && [ -z "$gtid" ] && [ "$seen" = 0 ]; then
+        promote "fresh cluster bootstrap"
+      else
+        log "no primary found yet; staying read-only"
+      fi
+    done

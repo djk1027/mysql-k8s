@@ -1,0 +1,159 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: proxysql-config
+  namespace: mysql
+data:
+  # __XXX__ 는 initContainer 가 Secret 값으로 치환한다.
+  proxysql.cnf.tpl: |
+    datadir="/var/lib/proxysql"
+
+    admin_variables=
+    {
+      admin_credentials="admin:__PROXYSQL_ADMIN_PASSWORD__"
+      mysql_ifaces="0.0.0.0:6032"
+    }
+
+    mysql_variables=
+    {
+      threads=4
+      max_connections=2048
+      interfaces="0.0.0.0:6033"
+      server_version="8.0.36"
+      monitor_username="monitor"
+      monitor_password="__MONITOR_PASSWORD__"
+      monitor_connect_interval=2000
+      monitor_ping_interval=2000
+      monitor_read_only_interval=1000
+      monitor_read_only_timeout=500
+      monitor_writer_is_also_reader=true
+      connect_timeout_server=1000
+    }
+
+    # 전부 reader(20) 로 등록해 두면, monitor 가 read_only=0 인 노드를 writer(10) 로 옮긴다.
+    mysql_servers=
+    (
+      { address="mysql-0.mysql", port=3306, hostgroup=20, max_connections=200 },
+      { address="mysql-1.mysql", port=3306, hostgroup=20, max_connections=200 },
+      { address="mysql-2.mysql", port=3306, hostgroup=20, max_connections=200 }
+    )
+
+    mysql_replication_hostgroups=
+    (
+      { writer_hostgroup=10, reader_hostgroup=20, check_type="read_only", comment="mysql" }
+    )
+
+    mysql_users=
+    (
+      { username="app", password="__APP_PASSWORD__", default_hostgroup=10, active=1 }
+    )
+
+    mysql_query_rules=
+    (
+      { rule_id=1, active=1, match_digest="^SELECT.*FOR UPDATE", destination_hostgroup=10, apply=1 },
+      { rule_id=2, active=1, match_digest="^SELECT", destination_hostgroup=20, apply=1 }
+    )
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: proxysql
+  namespace: mysql
+  labels:
+    app: proxysql
+spec:
+  selector:
+    app: proxysql
+  ports:
+    - name: mysql
+      port: 6033
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: proxysql
+  namespace: mysql
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: proxysql
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: proxysql
+  namespace: mysql
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: proxysql
+  template:
+    metadata:
+      labels:
+        app: proxysql
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: proxysql
+      initContainers:
+        - name: render-config
+          image: busybox:1.36
+          command:
+            - sh
+            - -ec
+            - |
+              sed -e "s/__PROXYSQL_ADMIN_PASSWORD__/$PROXYSQL_ADMIN_PASSWORD/" \
+                  -e "s/__MONITOR_PASSWORD__/$MONITOR_PASSWORD/" \
+                  -e "s/__APP_PASSWORD__/$APP_PASSWORD/" \
+                  /tpl/proxysql.cnf.tpl > /rendered/proxysql.cnf
+          envFrom:
+            - secretRef:
+                name: mysql-credentials
+          volumeMounts:
+            - name: tpl
+              mountPath: /tpl
+            - name: rendered
+              mountPath: /rendered
+      containers:
+        - name: proxysql
+          image: proxysql/proxysql:2.7.3
+          ports:
+            - name: mysql
+              containerPort: 6033
+            - name: admin
+              containerPort: 6032
+          readinessProbe:
+            tcpSocket:
+              port: 6033
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 6032
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts:
+            - name: rendered
+              mountPath: /etc/proxysql.cnf
+              subPath: proxysql.cnf
+            - name: data
+              mountPath: /var/lib/proxysql
+      volumes:
+        - name: tpl
+          configMap:
+            name: proxysql-config
+        - name: rendered
+          emptyDir: {}
+        - name: data
+          emptyDir: {}

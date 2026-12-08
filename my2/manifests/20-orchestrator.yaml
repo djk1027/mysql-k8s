@@ -1,0 +1,141 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: orchestrator-config
+  namespace: mysql
+data:
+  orchestrator.conf.json: |
+    {
+      "Debug": false,
+      "ListenAddress": ":3000",
+
+      "BackendDB": "sqlite",
+      "SQLite3DataFile": "/var/lib/orchestrator/orchestrator.db",
+
+      "MySQLTopologyUser": "orchestrator",
+      "MySQLTopologyPassword": "${ORC_TOPOLOGY_PASSWORD}",
+
+      "InstancePollSeconds": 5,
+      "DiscoverByShowSlaveHosts": true,
+      "HostnameResolveMethod": "none",
+      "MySQLHostnameResolveMethod": "@@report_host",
+      "DetectClusterAliasQuery": "SELECT 'mysql'",
+      "ReasonableReplicationLagSeconds": 10,
+      "UnseenInstanceForgetHours": 240,
+
+      "RecoverMasterClusterFilters": ["*"],
+      "RecoverIntermediateMasterClusterFilters": ["*"],
+      "RecoveryPeriodBlockSeconds": 60,
+      "FailureDetectionPeriodBlockMinutes": 1,
+      "ApplyMySQLPromotionAfterMasterFailover": true,
+      "DelayMasterPromotionIfSQLThreadNotUpToDate": true,
+      "MasterFailoverDetachReplicaMasterHost": false,
+      "MasterFailoverLostInstancesDowntimeMinutes": 0,
+      "PreventCrossDataCenterMasterFailover": false,
+
+      "OnFailureDetectionProcesses": ["echo 'detected {failureType} on {failureCluster}: {failedHost}'"],
+      "PostMasterFailoverProcesses": ["echo 'failover done: {failedHost} -> {successorHost}'"]
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orchestrator
+  namespace: mysql
+  labels:
+    app: orchestrator
+spec:
+  selector:
+    app: orchestrator
+  ports:
+    - name: http
+      port: 3000
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: orchestrator
+  namespace: mysql
+spec:
+  serviceName: orchestrator
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orchestrator
+  template:
+    metadata:
+      labels:
+        app: orchestrator
+    spec:
+      containers:
+        - name: orchestrator
+          image: openarkcode/orchestrator:latest
+          workingDir: /usr/local/orchestrator
+          command:
+            - /usr/local/orchestrator/orchestrator
+            - -config
+            - /etc/orchestrator/orchestrator.conf.json
+            - http
+          env:
+            - name: ORC_TOPOLOGY_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: mysql-credentials, key: ORC_TOPOLOGY_PASSWORD}
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 3000
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/orchestrator
+            - name: data
+              mountPath: /var/lib/orchestrator
+        # Orchestrator 는 시드 호스트를 스스로 찾지 못하므로 주기적으로 discover 를 호출한다 (멱등).
+        - name: discover
+          image: curlimages/curl:8.11.1
+          command:
+            - sh
+            - -c
+            - |
+              while true; do
+                for h in $MYSQL_HOSTS; do
+                  curl -fsS -m 5 -o /dev/null "http://127.0.0.1:3000/api/discover/$h/3306" || echo "discover $h failed"
+                done
+                sleep 30
+              done
+          env:
+            - name: MYSQL_HOSTS
+              value: >-
+                mysql-0.mysql.mysql.svc.cluster.local
+                mysql-1.mysql.mysql.svc.cluster.local
+                mysql-2.mysql.mysql.svc.cluster.local
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+      volumes:
+        - name: config
+          configMap:
+            name: orchestrator-config
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        storageClassName: mysql-hostpath
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

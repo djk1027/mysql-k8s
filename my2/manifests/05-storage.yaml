@@ -1,0 +1,70 @@
+# 이 클러스터에는 StorageClass(동적 프로비저너)가 없어서 hostPath 정적 PV 를 쓴다.
+# claimRef 로 PVC 와 1:1 고정한다. 프로비저너가 있는 클러스터에서는 이 파일을 빼고
+# volumeClaimTemplates 의 storageClassName 만 바꾸면 된다.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: mysql-data-0
+spec:
+  storageClassName: mysql-hostpath
+  capacity:
+    storage: 5Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  claimRef:
+    namespace: mysql
+    name: data-mysql-0
+  hostPath:
+    path: /var/lib/mysql-k8s/mysql-0
+    type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: mysql-data-1
+spec:
+  storageClassName: mysql-hostpath
+  capacity:
+    storage: 5Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  claimRef:
+    namespace: mysql
+    name: data-mysql-1
+  hostPath:
+    path: /var/lib/mysql-k8s/mysql-1
+    type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: mysql-data-2
+spec:
+  storageClassName: mysql-hostpath
+  capacity:
+    storage: 5Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  claimRef:
+    namespace: mysql
+    name: data-mysql-2
+  hostPath:
+    path: /var/lib/mysql-k8s/mysql-2
+    type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: orchestrator-data-0
+spec:
+  storageClassName: mysql-hostpath
+  capacity:
+    storage: 1Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  claimRef:
+    namespace: mysql
+    name: data-orchestrator-0
+  hostPath:
+    path: /var/lib/mysql-k8s/orchestrator-0
+    type: DirectoryOrCreate

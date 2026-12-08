@@ -1,0 +1,155 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql
+  namespace: mysql
+  labels:
+    app: mysql
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: mysql
+  ports:
+    - name: mysql
+      port: 3306
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mysql
+  namespace: mysql
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: mysql
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mysql
+  namespace: mysql
+spec:
+  serviceName: mysql
+  # 바꿀 때는 아래 MYSQL_REPLICAS, proxysql.cnf 의 mysql_servers,
+  # orchestrator 의 discover 목록도 함께 바꿔야 한다.
+  replicas: 3
+  selector:
+    matchLabels:
+      app: mysql
+  template:
+    metadata:
+      labels:
+        app: mysql
+    spec:
+      terminationGracePeriodSeconds: 60
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: mysql
+      initContainers:
+        - name: init-config
+          image: mysql:8.0
+          command:
+            - bash
+            - -ec
+            - |
+              ord=${HOSTNAME##*-}
+              while read -r k v _; do [ "$k" = search ] && search=$v; done < /etc/resolv.conf
+              cp /config/mysql.cnf /conf.d/mysql.cnf
+              cat > /conf.d/node.cnf <<EOF
+              [mysqld]
+              server_id   = $((100 + ord))
+              report_host = $HOSTNAME.mysql.$search
+              report_port = 3306
+              EOF
+              cat /conf.d/node.cnf
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            - name: conf-d
+              mountPath: /conf.d
+      containers:
+        - name: mysql
+          image: mysql:8.0
+          env:
+            - name: MYSQL_INITDB_SKIP_TZINFO
+              value: "1"
+          envFrom:
+            - secretRef:
+                name: mysql-credentials
+          ports:
+            - name: mysql
+              containerPort: 3306
+          startupProbe:
+            exec:
+              command: ["bash", "-c", "MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysqladmin -h127.0.0.1 -uroot ping"]
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: ["bash", "-c", "MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysql -h127.0.0.1 -uroot -e 'SELECT 1'"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command: ["bash", "-c", "MYSQL_PWD=\"$MYSQL_ROOT_PASSWORD\" mysqladmin -h127.0.0.1 -uroot ping"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/mysql
+            - name: conf-d
+              mountPath: /etc/mysql/conf.d
+            - name: config
+              mountPath: /docker-entrypoint-initdb.d/init.sh
+              subPath: init.sh
+        - name: agent
+          image: mysql:8.0
+          command: ["bash", "/config/agent.sh"]
+          env:
+            - name: MYSQL_REPLICAS
+              value: "3"
+            - name: SERVICE_NAME
+              value: mysql
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: mysql-credentials, key: MYSQL_ROOT_PASSWORD}
+            - name: REPL_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: mysql-credentials, key: REPL_PASSWORD}
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+          volumeMounts:
+            - name: config
+              mountPath: /config
+      volumes:
+        - name: config
+          configMap:
+            name: mysql-config
+        - name: conf-d
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        storageClassName: mysql-hostpath
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
